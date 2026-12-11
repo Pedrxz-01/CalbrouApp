@@ -1,0 +1,36 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function verified() { return request.auth != null && request.auth.token.email_verified == true; }
+    function me() { return request.auth.token.email.lower(); }
+    function teamDoc() { return /databases/$(database)/documents/team/$(me()); }
+    function setupDoc() { return /databases/$(database)/documents/config/setup; }
+    function isMember() { return verified() && exists(teamDoc()); }
+    function isAdmin() { return isMember() && get(teamDoc()).data.role == 'admin'; }
+
+    // Primeiro acesso: a primeira pessoa a entrar vira administradora (uma única vez).
+    match /config/{id} {
+      allow create: if verified() && id == 'setup' && !exists(setupDoc()) && request.resource.data.admin == me();
+    }
+
+    // Equipe: cada pessoa lê o próprio cadastro; só administrador lista e altera.
+    match /team/{id} {
+      allow get: if verified() && id == me();
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (verified() && id == me() && request.resource.data.role == 'admin' && !exists(setupDoc()) && existsAfter(setupDoc()));
+      allow update, delete: if isAdmin();
+    }
+
+    // Modelos de máquina (inclui a logo do relatório): equipe lê, administrador altera.
+    match /models/{id} {
+      allow read: if isMember();
+      allow write: if isAdmin();
+    }
+
+    // Dados privados de cada técnico (conta, assinatura, rascunho, histórico).
+    match /users/{uid}/items/{item} {
+      allow read, write: if isMember() && request.auth.uid == uid;
+    }
+  }
+}

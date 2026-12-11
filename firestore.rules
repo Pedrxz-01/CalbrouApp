@@ -1,0 +1,178 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- funções básicas ----------
+    function verified() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+    function me() { return request.auth.token.email.lower(); }
+    function roomDoc(rid) { return /databases/$(database)/documents/rooms/$(rid); }
+    function mdoc(rid) { return /databases/$(database)/documents/memberships/$(request.auth.uid + '_' + rid); }
+    function isMemberOf(rid) { return verified() && exists(mdoc(rid)) && get(mdoc(rid)).data.status == 'active'; }
+    function isAdminOf(rid) { return isMemberOf(rid) && get(mdoc(rid)).data.role == 'admin'; }
+    function inviteDoc(rid) { return /databases/$(database)/documents/rooms/$(rid)/invites/$(me()); }
+    // Sala sendo criada agora (no mesmo lote de gravações) pela própria pessoa.
+    function newRoomByMe(rid) { return !exists(roomDoc(rid)) && getAfter(roomDoc(rid)).data.ownerUid == request.auth.uid; }
+
+    // ---------- dono da plataforma e licenças ----------
+    function ownerEmail() { return 'pedro.henrique.ferreira1559@gmail.com'; }
+    function isOwner() { return verified() && me() == ownerEmail(); }
+    function licDoc(rid) { return /databases/$(database)/documents/licenses/$(rid); }
+    function keyDoc(k) { return /databases/$(database)/documents/licenseKeys/$(k); }
+    // Licença ativa e dentro do prazo (usa o relógio do servidor).
+    function licOk(rid) {
+      return exists(licDoc(rid)) && get(licDoc(rid)).data.status == 'ativa'
+        && (get(licDoc(rid)).data.expiraEm == null || request.time.toMillis() < get(licDoc(rid)).data.expiraEm);
+    }
+    function seatDoc(rid, n) { return /databases/$(database)/documents/licenses/$(rid)/seats/$(string(n)); }
+    function seatOkAfter(rid, d) {
+      return d.seat is int && d.seat >= 1 && existsAfter(seatDoc(rid, d.seat)) && getAfter(seatDoc(rid, d.seat)).data.uid == d.uid;
+    }
+    function usageDoc(rid) { return /databases/$(database)/documents/licenses/$(rid)/usage/$(string(request.time.year() * 100 + request.time.month())); }
+    // Limite mensal de relatórios: o relatório só entra junto com o contador +1.
+    function quotaOk(rid) {
+      return get(licDoc(rid)).data.maxReportsMonth == null
+        || (existsAfter(usageDoc(rid))
+            && getAfter(usageDoc(rid)).data.relatorios <= get(licDoc(rid)).data.maxReportsMonth
+            && getAfter(usageDoc(rid)).data.relatorios == (exists(usageDoc(rid)) ? get(usageDoc(rid)).data.relatorios + 1 : 1));
+    }
+    // Criar a licença da sala a partir de uma chave ainda não usada, copiando os limites dela.
+    function fromKey(rid) {
+      let d = request.resource.data;
+      let k = get(keyDoc(d.key)).data;
+      return d.status == 'ativa' && k.usadaPorSala == null
+        && getAfter(keyDoc(d.key)).data.usadaPorSala == rid
+        && d.plano == k.plano && d.maxSeats == k.maxSeats && d.maxReportsMonth == k.maxReportsMonth
+        && (k.dias == null
+            ? d.expiraEm == k.expiraEm
+            : (d.expiraEm >= request.time.toMillis() + k.dias * 86400000 - 86400000
+               && d.expiraEm <= request.time.toMillis() + k.dias * 86400000 + 86400000));
+    }
+
+    // Dono da plataforma: apenas a conta autorizada.
+    match /platform/owners {
+      allow get: if isOwner();
+    }
+
+    // Chaves de licença: só o dono cria, edita, reseta e exclui. Quem sabe a chave pode lê-la e usá-la uma vez.
+    match /licenseKeys/{k} {
+      allow get: if verified();
+      allow list: if isOwner();
+      allow create, delete: if isOwner();
+      allow update: if isOwner()
+        || (verified() && resource.data.usadaPorSala == null
+            && request.resource.data.usadaPorSala is string
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usadaPorSala', 'usadaEm'])
+            && newRoomByMe(request.resource.data.usadaPorSala));
+    }
+
+    // Licença de cada sala: o administrador da sala só lê; quem altera é o dono da plataforma.
+    match /licenses/{rid} {
+      allow get: if isMemberOf(rid) || isOwner();
+      allow list: if isOwner();
+      allow create: if isOwner() || (verified() && newRoomByMe(rid) && fromKey(rid));
+      allow update, delete: if isOwner();
+
+      // Assentos: cada pessoa ativa ocupa um número de 1 até o limite de acessos.
+      match /seats/{n} {
+        allow get: if verified();
+        allow list: if isAdminOf(rid) || isOwner();
+        allow create: if verified() && int(n) >= 1 && int(n) <= getAfter(licDoc(rid)).data.maxSeats
+          && request.resource.data.uid is string
+          && ((isAdminOf(rid) && licOk(rid))
+              || (request.resource.data.uid == request.auth.uid && exists(inviteDoc(rid)) && licOk(rid))
+              || (request.resource.data.uid == request.auth.uid && newRoomByMe(rid)));
+        allow delete: if verified() && (isAdminOf(rid) || isOwner() || resource.data.uid == request.auth.uid);
+      }
+
+      // Uso do mês (contador de relatórios).
+      match /usage/{m} {
+        allow read: if isMemberOf(rid) || isOwner();
+        allow write: if isOwner();
+        allow create, update: if isMemberOf(rid) && licOk(rid) && request.resource.data.relatorios is int
+          && m == string(request.time.year() * 100 + request.time.month())
+          && request.resource.data.relatorios == (resource == null ? 1 : resource.data.relatorios + 1)
+          && (get(licDoc(rid)).data.maxReportsMonth == null || request.resource.data.relatorios <= get(licDoc(rid)).data.maxReportsMonth);
+      }
+    }
+
+    // ---------- salas e pessoas ----------
+    match /memberships/{id} {
+      allow get: if verified() && (id.matches(request.auth.uid + '_.*') || (resource != null && isAdminOf(resource.data.rid)));
+      allow list: if verified() && (resource.data.uid == request.auth.uid || isAdminOf(resource.data.rid));
+      allow create: if verified()
+        && request.resource.data.uid == request.auth.uid
+        && id == request.auth.uid + '_' + request.resource.data.rid
+        && request.resource.data.email == me()
+        && (
+          // pedido de entrada com o código da sala (fica pendente, sem ocupar assento)
+          (request.resource.data.role == 'tech' && request.resource.data.status == 'pending')
+          // e-mail vinculado pelo administrador: entra direto, ocupando um assento
+          || (request.resource.data.status == 'active' && exists(inviteDoc(request.resource.data.rid))
+              && get(inviteDoc(request.resource.data.rid)).data.role == request.resource.data.role
+              && seatOkAfter(request.resource.data.rid, request.resource.data))
+          // criação da sala: quem cria vira administrador no assento 1
+          || (request.resource.data.role == 'admin' && request.resource.data.status == 'active'
+              && newRoomByMe(request.resource.data.rid) && seatOkAfter(request.resource.data.rid, request.resource.data))
+        );
+      allow update: if verified() && isAdminOf(resource.data.rid) && licOk(resource.data.rid)
+        && request.resource.data.uid == resource.data.uid && request.resource.data.rid == resource.data.rid
+        && (request.resource.data.status != 'active'
+            || (resource.data.status == 'active' && request.resource.data.seat == resource.data.seat)
+            || seatOkAfter(resource.data.rid, request.resource.data));
+      allow delete: if verified() && (isAdminOf(resource.data.rid) || (resource.data.uid == request.auth.uid && resource.data.role == 'tech'));
+    }
+
+    // Código de 6 dígitos -> sala. Só dá para ler sabendo o código (não há listagem).
+    match /roomCodes/{code} {
+      allow get: if verified();
+      allow create: if verified() && ((isAdminOf(request.resource.data.rid) && licOk(request.resource.data.rid)) || newRoomByMe(request.resource.data.rid));
+      allow delete: if verified() && isAdminOf(resource.data.rid);
+    }
+
+    match /rooms/{rid} {
+      allow read: if isMemberOf(rid);
+      // Sala só nasce junto com a licença criada a partir de uma chave.
+      allow create: if verified() && request.resource.data.ownerUid == request.auth.uid && !exists(roomDoc(rid)) && existsAfter(licDoc(rid));
+      allow update: if isAdminOf(rid) && licOk(rid);
+
+      // Código da sala: só administrador.
+      match /private/{d} {
+        allow create: if verified() && newRoomByMe(rid);
+        allow read, write: if isAdminOf(rid);
+      }
+      // Modelos de máquina (inclui a logo do relatório): com licença vencida ficam só para leitura.
+      match /models/{id} {
+        allow read: if isMemberOf(rid);
+        allow create, update: if isAdminOf(rid) && licOk(rid);
+        allow delete: if isAdminOf(rid);
+      }
+      // E-mails vinculados pelo administrador.
+      match /invites/{id} {
+        allow get: if verified() && id == me();
+        allow list: if isAdminOf(rid);
+        allow create, update: if isAdminOf(rid) && licOk(rid);
+        allow delete: if isAdminOf(rid);
+      }
+      // Relatórios (dados leves para estatísticas) e arquivos (dados para refazer o PDF).
+      match /reports/{id} {
+        allow create: if isMemberOf(rid) && licOk(rid) && request.resource.data.uid == request.auth.uid && quotaOk(rid);
+        allow read: if isAdminOf(rid) || (isMemberOf(rid) && resource.data.uid == request.auth.uid);
+        allow delete: if isAdminOf(rid);
+      }
+      match /files/{id} {
+        allow create: if isMemberOf(rid) && licOk(rid) && request.resource.data.uid == request.auth.uid;
+        allow read: if isAdminOf(rid) || (isMemberOf(rid) && resource.data.uid == request.auth.uid);
+        allow delete: if isAdminOf(rid);
+      }
+    }
+
+    // Conta e rascunho de cada pessoa (assinatura, nome).
+    match /users/{uid}/items/{item} {
+      allow read, write: if verified() && request.auth.uid == uid;
+    }
+  }
+}
