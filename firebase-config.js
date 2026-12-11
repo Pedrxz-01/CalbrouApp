@@ -1,10 +1,10 @@
-// Configuração gerada para o projeto Firebase do CheckFlow
+// Cole aqui a configuração do app web do Firebase:
+// Console do Firebase > Configurações do projeto (engrenagem) > Seus apps > App da Web > "Configuração do SDK".
 export const firebaseConfig = {
-  apiKey: "AIzaSyAXmJJVZ6cNrqEWniGjoaQFa7BzBHwN-Tc",
-  authDomain: "reflecting-fire-lk4jk.firebaseapp.com",
-  projectId: "reflecting-fire-lk4jk",
-  storageBucket: "reflecting-fire-lk4jk.firebasestorage.app",
-  messagingSenderId: "549299940705",
-  appId: "1:549299940705:web:e5c538e800bc9c3433a920",
-  firestoreDatabaseId: "ai-studio-42ecfa75-926e-4107-bede-acdd4856c1e5"
+  apiKey: "COLE_AQUI",
+  authDomain: "SEU-PROJETO.firebaseapp.com",
+  projectId: "SEU-PROJETO",
+  storageBucket: "SEU-PROJETO.firebasestorage.app",
+  messagingSenderId: "000000000000",
+  appId: "1:000000000000:web:0000000000000000"
 };
